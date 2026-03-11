@@ -1,0 +1,33 @@
+[Unit]
+Description=Phone DBUS Service
+Documentation=https://github.com/pipobscure/linux-phone-service
+After=network.target ModemManager.service dbus.service
+Wants=ModemManager.service
+BindsTo=dbus.service
+
+[Service]
+Type=dbus
+BusName=fyi.ordner.Phone
+ExecStart=/usr/local/bin/phone-service
+Restart=on-failure
+RestartSec=5
+User=root
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=phone-service
+
+# Environment
+Environment=RUST_LOG=phone_service=info,warn
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/phone-service
+StateDirectory=phone-service
+LogsDirectory=phone-service
+
+[Install]
+WantedBy=multi-user.target
