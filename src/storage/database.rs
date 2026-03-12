@@ -27,10 +27,19 @@ impl Storage {
                 text TEXT NOT NULL,
                 direction TEXT NOT NULL CHECK(direction IN ('incoming', 'outgoing')),
                 is_read INTEGER NOT NULL DEFAULT 0,
-                sent_at TEXT NOT NULL,
-                modem_path TEXT
+                sent_at TEXT NOT NULL
             );
             ",
+        )?;
+        // Idempotent migration: drop legacy modem_path column if it exists.
+        let _ = conn.execute("ALTER TABLE sms_messages DROP COLUMN modem_path", []);
+        // Any calls still marked 'ongoing' from a previous session that crashed or
+        // was killed without recording a final disposition are now unreachable.
+        // Mark them missed so they don't linger in the UI.
+        conn.execute(
+            "UPDATE calls SET disposition='missed', ended_at=CURRENT_TIMESTAMP \
+             WHERE disposition='ongoing'",
+            [],
         )?;
         Ok(())
     }

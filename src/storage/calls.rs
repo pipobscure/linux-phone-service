@@ -92,6 +92,20 @@ impl Storage {
         Ok(records)
     }
 
+    /// Return the disposition of a single call record by id, or None if not found.
+    pub fn get_call_disposition(&self, id: i64) -> Result<Option<String>> {
+        let conn = self.lock();
+        match conn.query_row(
+            "SELECT disposition FROM calls WHERE id=?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        ) {
+            Ok(d) => Ok(Some(d)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e).context("get_call_disposition"),
+        }
+    }
+
     /// Delete a single call record by id.
     pub fn delete_call(&self, id: i64) -> Result<()> {
         let conn = self.lock();

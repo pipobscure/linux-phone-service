@@ -1,3 +1,4 @@
+use std::os::unix::process::CommandExt as _;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -8,12 +9,14 @@ use zbus::object_server::InterfaceRef;
 use zbus::Connection;
 
 use crate::audio;
+use std::sync::atomic::Ordering;
+
 use crate::dbus_interfaces::modem_manager::{
     CallProxy, MessagingProxy, ModemProxy, ObjectManagerProxy, SmsProxy, VoiceProxy,
 };
 use crate::notification;
 use crate::service::phone_service::PhoneService;
-use crate::service::{ActiveCall, CallDirection, ModemInfo, SharedState};
+use crate::service::{ActiveCall, CallDirection, SharedState};
 
 // ── MM call-state constants ───────────────────────────────────────────────────
 const MM_CALL_STATE_RINGING_IN: i32 = 3;
@@ -105,10 +108,24 @@ async fn watch_modem_manager(
                     let path = args.object_path.to_string();
                     if args.interfaces.iter().any(|i| i == "org.freedesktop.ModemManager1.Modem") {
                         info!(path, "modem removed via InterfacesRemoved");
-                        state.known_modems.lock().await.remove(&path);
-                        let ctxt = service_ref.signal_context();
-                        if let Err(e) = PhoneService::modem_removed(ctxt, &path).await {
-                            warn!(path, "emit ModemRemoved: {:#}", e);
+                        state.monitored_modems.lock().await.remove(&path);
+                        let no_modems = {
+                            let mut caps = state.modem_caps.lock().await;
+                            caps.remove(&path);
+                            let best = best_modem_path(&caps);
+                            let best_score = best.as_deref()
+                                .and_then(|p| caps.get(p).copied())
+                                .unwrap_or(0);
+                            *state.preferred_modem_path.lock().await = best;
+                            state.voice_available.store(best_score >= 2, Ordering::Relaxed);
+                            state.sms_available.store(best_score >= 1, Ordering::Relaxed);
+                            caps.is_empty()
+                        };
+                        if no_modems {
+                            let ctxt = service_ref.signal_context();
+                            if let Err(e) = PhoneService::availability_changed(ctxt, false).await {
+                                warn!(path, "emit AvailabilityChanged(false): {:#}", e);
+                            }
                         }
                     }
                 }
@@ -118,7 +135,15 @@ async fn watch_modem_manager(
                     if args.name == "org.freedesktop.ModemManager1" {
                         if args.new_owner.as_deref().unwrap_or("").is_empty() {
                             info!("ModemManager disappeared from bus");
-                            state.known_modems.lock().await.clear();
+                            state.monitored_modems.lock().await.clear();
+                            state.modem_caps.lock().await.clear();
+                            *state.preferred_modem_path.lock().await = None;
+                            state.voice_available.store(false, Ordering::Relaxed);
+                            state.sms_available.store(false, Ordering::Relaxed);
+                            let ctxt = service_ref.signal_context();
+                            if let Err(e) = PhoneService::availability_changed(ctxt, false).await {
+                                warn!("emit AvailabilityChanged(false) on MM exit: {:#}", e);
+                            }
                         } else {
                             info!("ModemManager appeared on bus, enumerating modems");
                             let c = conn.clone();
@@ -174,35 +199,40 @@ async fn on_modem_added(
     state: &Arc<SharedState>,
     service_ref: &InterfaceRef<PhoneService>,
 ) -> Result<()> {
-    let modem = ModemProxy::builder(conn)
-        .path(modem_path)
-        .map_err(|e| anyhow::anyhow!("modem path: {}", e))?
-        .build()
-        .await
-        .context("build ModemProxy")?;
-
-    let manufacturer = modem.manufacturer().await.unwrap_or_default();
-    let model = modem.model().await.unwrap_or_default();
-    let equipment_id = modem.equipment_identifier().await.unwrap_or_default();
-    let modem_state = modem.state().await.unwrap_or(0);
-
-    let info = ModemInfo {
-        path: modem_path.to_string(),
-        manufacturer,
-        model,
-        equipment_id,
-        state: modem_state,
+    // Deduplicate: skip if we already have a monitor task for this modem.
+    let first_modem = {
+        let mut monitored = state.monitored_modems.lock().await;
+        if monitored.contains(modem_path) {
+            debug!(modem_path, "already monitoring this modem, skipping");
+            return Ok(());
+        }
+        let was_empty = monitored.is_empty();
+        monitored.insert(modem_path.to_string());
+        was_empty
     };
 
-    state
-        .known_modems
-        .lock()
-        .await
-        .insert(modem_path.to_string(), info);
+    // Detect capabilities: voice requires POTS (0x01), CDMA/EVDO (0x02), or
+    // GSM/UMTS (0x04).  SMS works on any modem including data-only ones.
+    // Score: 2 = voice+SMS, 1 = SMS-only.  Track per-modem so we can pick
+    // the most capable one when multiple modems are present.
+    let has_voice = read_modem_voice_capability(conn, modem_path).await;
+    let score: u8 = if has_voice { 2 } else { 1 };
+    {
+        let mut caps = state.modem_caps.lock().await;
+        caps.insert(modem_path.to_string(), score);
+        let best = best_modem_path(&caps);
+        let best_score = best.as_deref().and_then(|p| caps.get(p).copied()).unwrap_or(0);
+        *state.preferred_modem_path.lock().await = best;
+        state.voice_available.store(best_score >= 2, Ordering::Relaxed);
+        state.sms_available.store(best_score >= 1, Ordering::Relaxed);
+    }
+    info!(modem_path, has_voice, score, "modem capabilities updated");
 
-    let ctxt = service_ref.signal_context();
-    if let Err(e) = PhoneService::modem_added(ctxt, modem_path).await {
-        warn!(modem_path, "emit ModemAdded: {:#}", e);
+    if first_modem {
+        let ctxt = service_ref.signal_context();
+        if let Err(e) = PhoneService::availability_changed(ctxt, true).await {
+            warn!(modem_path, "emit AvailabilityChanged(true): {:#}", e);
+        }
     }
 
     // Spawn the call + SMS monitors for this modem.
@@ -210,13 +240,59 @@ async fn on_modem_added(
     let state_clone = state.clone();
     let sref_clone = service_ref.clone();
     let mp = modem_path.to_string();
+    let state_cleanup = state.clone();
+    let mp_cleanup = mp.clone();
     tokio::spawn(async move {
         if let Err(e) = monitor_modem(conn_clone, &mp, state_clone, sref_clone).await {
             error!(modem_path = mp, "monitor_modem exited: {:#}", e);
         }
+        state_cleanup.monitored_modems.lock().await.remove(&mp_cleanup);
     });
 
     Ok(())
+}
+
+/// Return the path of the modem with the highest capability score, or None if
+/// the map is empty.  Ties are broken arbitrarily (max_by_key picks one).
+fn best_modem_path(caps: &std::collections::HashMap<String, u8>) -> Option<String> {
+    caps.iter()
+        .max_by_key(|(_, &score)| score)
+        .map(|(path, _)| path.clone())
+}
+
+/// Return whether the modem has hardware voice support.
+/// Uses the Ports property: an AUDIO port (MM_MODEM_PORT_TYPE_AUDIO = 8) indicates
+/// a hardware voice path is present.  This is more reliable than CurrentCapabilities,
+/// which reports GSM/UMTS for data-only modems (e.g. Quectel RM520N-GL) even though
+/// they have no audio codec.  Returns false on any error (safe default).
+async fn read_modem_voice_capability(conn: &Connection, modem_path: &str) -> bool {
+    const MM_MODEM_PORT_TYPE_AUDIO: u32 = 8;
+
+    let builder = match ModemProxy::builder(conn).path(modem_path) {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(modem_path, "ModemProxy path error: {:#}", e);
+            return false;
+        }
+    };
+    let proxy = match builder.build().await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(modem_path, "build ModemProxy: {:#}", e);
+            return false;
+        }
+    };
+    match proxy.ports().await {
+        Ok(ports) => {
+            let has_audio = ports.iter().any(|(_, t)| *t == MM_MODEM_PORT_TYPE_AUDIO);
+            debug!(modem_path, has_audio, "Ports read for voice detection");
+            has_audio
+        }
+        Err(e) => {
+            warn!(modem_path, "Ports property: {:#}", e);
+            false
+        }
+    }
 }
 
 async fn monitor_modem(
@@ -370,7 +446,7 @@ async fn handle_call_added(
         }
 
         // Send desktop notification.
-        let notif_results = notification::send_to_all_users(
+        let notif_handles = notification::notify_all_users(
             &state.system_conn,
             &format!("Incoming call from {}", number),
             "Use Answer or Decline to respond.",
@@ -381,35 +457,40 @@ async fn handle_call_added(
         .unwrap_or_default();
 
         // Spawn a task per notification to handle the user response.
-        for (notif_id, session_conn) in notif_results {
+        for (_uid, child) in notif_handles {
             let s = state.clone();
             let cp = call_path.to_string();
             let sys = state.system_conn.clone();
             tokio::spawn(async move {
-                handle_notification_response(notif_id, session_conn, &cp, &s, &sys).await;
+                handle_notification_response(child, &cp, &s, &sys).await;
             });
         }
     }
 
-    // Spawn a state-change monitor for this call regardless of initial state.
-    let conn_clone = conn.clone();
-    let state_clone = state.clone();
-    let sr_clone = service_ref.clone();
-    let cp = call_path.to_string();
-    let num = number.clone();
-    let mp = modem_path.to_string();
-    tokio::spawn(async move {
-        if let Err(e) =
-            monitor_call_state(conn_clone, &cp, &num, state_clone, sr_clone, &mp).await
-        {
-            error!(call_path = cp, "monitor_call_state: {:#}", e);
-        }
-    });
+    // Spawn a state-change monitor for this call unless dial() already started one.
+    // The monitored_calls guard inside monitor_call_state also prevents duplicates,
+    // but checking here avoids an unnecessary tokio::spawn.
+    let already_monitored = state.monitored_calls.lock().await.contains(call_path);
+    if !already_monitored {
+        let conn_clone = conn.clone();
+        let state_clone = state.clone();
+        let sr_clone = service_ref.clone();
+        let cp = call_path.to_string();
+        let num = number.clone();
+        let mp = modem_path.to_string();
+        tokio::spawn(async move {
+            if let Err(e) =
+                monitor_call_state(conn_clone, &cp, &num, state_clone, sr_clone, &mp).await
+            {
+                error!(call_path = cp, "monitor_call_state: {:#}", e);
+            }
+        });
+    }
 
     Ok(())
 }
 
-async fn monitor_call_state(
+pub(crate) async fn monitor_call_state(
     conn: Connection,
     call_path: &str,
     number: &str,
@@ -417,6 +498,17 @@ async fn monitor_call_state(
     service_ref: InterfaceRef<PhoneService>,
     modem_path: &str,
 ) -> Result<()> {
+    // Register this call as being monitored; skip if already handled (e.g. dial()
+    // spawned us directly and CallAdded also fires).
+    {
+        let mut mc = state.monitored_calls.lock().await;
+        if mc.contains(call_path) {
+            debug!(call_path, "already monitoring this call, skipping duplicate");
+            return Ok(());
+        }
+        mc.insert(call_path.to_string());
+    }
+
     let call_proxy = CallProxy::builder(&conn)
         .path(call_path)
         .map_err(|e| anyhow::anyhow!("call path: {}", e))?
@@ -424,11 +516,21 @@ async fn monitor_call_state(
         .await
         .context("build CallProxy for state monitor")?;
 
+    // Check current state before subscribing to handle the race where the call
+    // has already terminated by the time this monitor starts.
+    let initial_state = call_proxy.state().await.unwrap_or(-1);
+    if initial_state == MM_CALL_STATE_TERMINATED {
+        warn!(call_path, "call already in TERMINATED state, cleaning up");
+        on_call_terminated(call_path, number, &state, &service_ref).await;
+        return Ok(());
+    }
+
     let mut state_changed = call_proxy
         .receive_state_changed()
         .await
         .map_err(|e| anyhow::anyhow!("subscribe StateChanged: {}", e))?;
 
+    let mut reached_terminal = false;
     while let Some(signal) = state_changed.next().await {
         let args = match signal.args() {
             Ok(a) => a,
@@ -455,12 +557,22 @@ async fn monitor_call_state(
             }
             MM_CALL_STATE_TERMINATED => {
                 on_call_terminated(call_path, number, &state, &service_ref).await;
+                reached_terminal = true;
                 break;
             }
             _ => {}
         }
     }
 
+    // If the stream ended without a TERMINATED signal (MM removed the call object
+    // without a proper state transition, or the modem disconnected), clean up so
+    // the DB record is not left as "ongoing" indefinitely.
+    if !reached_terminal {
+        warn!(call_path, "call state stream ended without TERMINATED signal, cleaning up");
+        on_call_terminated(call_path, number, &state, &service_ref).await;
+    }
+
+    state.monitored_calls.lock().await.remove(call_path);
     Ok(())
 }
 
@@ -529,10 +641,9 @@ async fn on_call_terminated(
         // Determine disposition: if it's still "ongoing", it was missed.
         let current_disp = state
             .storage
-            .get_calls(Some(1))
+            .get_call_disposition(call.db_id)
             .ok()
-            .and_then(|v| v.into_iter().find(|r| r.id == call.db_id))
-            .map(|r| r.disposition)
+            .flatten()
             .unwrap_or_else(|| "ongoing".to_string());
 
         disposition = if current_disp == "ongoing" {
@@ -562,14 +673,13 @@ async fn on_call_terminated(
 // ── Notification response handler ─────────────────────────────────────────────
 
 async fn handle_notification_response(
-    notif_id: u32,
-    session_conn: zbus::Connection,
+    child: tokio::process::Child,
     call_path: &str,
     state: &Arc<SharedState>,
     system_conn: &Connection,
 ) {
-    match notification::monitor_action(&session_conn, notif_id, 60).await {
-        Ok(Some(action)) => {
+    match notification::wait_for_action(child, 60).await {
+        Some(action) => {
             info!(call_path, action, "user responded to incoming call notification");
             match action.as_str() {
                 "answer" => {
@@ -621,11 +731,8 @@ async fn handle_notification_response(
                 other => warn!(call_path, action = other, "unknown notification action"),
             }
         }
-        Ok(None) => {
+        None => {
             debug!(call_path, "notification timed out or was dismissed");
-        }
-        Err(e) => {
-            warn!(call_path, "monitor_action error: {:#}", e);
         }
     }
 }
@@ -637,7 +744,7 @@ async fn handle_sms_added(
     sms_path: &str,
     state: &Arc<SharedState>,
     service_ref: &InterfaceRef<PhoneService>,
-    modem_path: &str,
+    _modem_path: &str,
 ) -> Result<()> {
     let sms_proxy = SmsProxy::builder(conn)
         .path(sms_path)
@@ -654,7 +761,7 @@ async fn handle_sms_added(
     let now = Utc::now();
     let db_id = state
         .storage
-        .add_sms(&number, &text, "incoming", &now, Some(modem_path))
+        .add_sms(&number, &text, "incoming", &now)
         .context("add_sms to DB")?;
 
     let ctxt = service_ref.signal_context();
@@ -668,22 +775,79 @@ async fn handle_sms_added(
         text.clone()
     };
 
-    if let Err(e) = notification::send_to_all_users(
+    let notif_handles = notification::notify_all_users(
         &state.system_conn,
         &format!("SMS from {}", number),
         &preview,
-        &[],
+        &[("view", "View")],
         "Phone",
     )
     .await
-    {
-        warn!(sms_path, "send SMS notification: {:#}", e);
+    .unwrap_or_else(|e| { warn!(sms_path, "send SMS notification: {:#}", e); vec![] });
+
+    // Open the phone panel to the relevant thread when the user taps "View".
+    for (uid, child) in notif_handles {
+        let n = number.clone();
+        tokio::spawn(async move {
+            match notification::wait_for_action(child, 300).await {
+                Some(action) if action == "view" => {
+                    info!(number = n, "SMS notification 'view' action");
+                    let runtime_dir = format!("/run/user/{}", uid);
+                    let wayland_display = read_user_env(uid, "WAYLAND_DISPLAY")
+                        .unwrap_or_else(|| "wayland-1".to_string());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = std::process::Command::new("qs")
+                            .args(["-c", "noctalia-shell", "ipc", "call",
+                                   "plugin:phone-ui", "openThread", &n])
+                            .env("XDG_RUNTIME_DIR", &runtime_dir)
+                            .env("WAYLAND_DISPLAY", &wayland_display)
+                            .uid(uid)
+                            .gid(uid)
+                            .status();
+                    });
+                }
+                Some(action) => {
+                    warn!(number = n, action, "unexpected SMS notification action");
+                }
+                None => {}
+            }
+        });
     }
 
     Ok(())
 }
 
 // ── Utility ───────────────────────────────────────────────────────────────────
+
+/// Read a single env var from /proc/{pid}/environ for the first process owned by `uid`.
+fn read_user_env(uid: u32, var: &str) -> Option<String> {
+    let prefix = format!("{}=", var);
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let pid_str = entry.file_name();
+        let pid_str = pid_str.to_string_lossy();
+        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        // Check owner via /proc/{pid}/status
+        let status = std::fs::read_to_string(format!("/proc/{}/status", pid_str)).unwrap_or_default();
+        let owned = status.lines().any(|l| {
+            l.starts_with("Uid:") && l.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok()) == Some(uid)
+        });
+        if !owned {
+            continue;
+        }
+        let environ = std::fs::read(format!("/proc/{}/environ", pid_str)).unwrap_or_default();
+        for chunk in environ.split(|&b| b == 0) {
+            if let Ok(s) = std::str::from_utf8(chunk) {
+                if let Some(val) = s.strip_prefix(&prefix) {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
 
 async fn find_active_user_uid(system_conn: &Connection) -> Option<u32> {
     notification::find_active_sessions(system_conn)

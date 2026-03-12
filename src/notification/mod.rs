@@ -1,13 +1,10 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
 use tracing::{debug, warn};
 use zbus::Connection;
 
 use crate::dbus_interfaces::logind::{Login1ManagerProxy, Login1SessionProxy};
-use crate::dbus_interfaces::notifications::NotificationsProxy;
 
 /// Describes a user session that can receive desktop notifications.
 #[derive(Debug, Clone)]
@@ -57,148 +54,85 @@ pub async fn find_active_sessions(system_conn: &Connection) -> Result<Vec<UserSe
     Ok(result)
 }
 
-/// Connect to the per-user session bus at `/run/user/{uid}/bus`.
-pub async fn connect_session_bus(uid: u32) -> Result<Connection> {
-    let address = format!("unix:path=/run/user/{}/bus", uid);
-    zbus::ConnectionBuilder::address(address.as_str())
-        .map_err(|e| anyhow::anyhow!("bad address: {}", e))?
-        .build()
-        .await
-        .with_context(|| format!("connect to session bus for uid {}", uid))
-}
-
 // ── Public API ───────────────────────────────────────────────────────────────
 
-/// Send a desktop notification to every active graphical user session.
+/// Send a desktop notification to every active graphical user session by
+/// spawning `notify-send --wait` as the actual user.
 ///
-/// Returns a vec of `(notification_id, session_connection)` — one entry per
-/// session that successfully received the notification.  The caller can then
-/// call [`monitor_action`] on each entry to wait for user interaction.
-pub async fn send_to_all_users(
+/// Running as the user (not root) avoids the D-Bus EXTERNAL-auth rejection
+/// that occurs when a system service tries to connect to a user session bus.
+///
+/// Returns one `(uid, Child)` handle per session that successfully spawned.
+/// Call [`wait_for_action`] on each child to learn whether the user clicked
+/// an action button.
+pub async fn notify_all_users(
     system_conn: &Connection,
     summary: &str,
     body: &str,
     actions: &[(&str, &str)], // (key, label) pairs
     app_name: &str,
-) -> Result<Vec<(u32, Connection)>> {
-    let sessions = find_active_sessions(system_conn).await?;
-    let mut results = Vec::new();
+) -> Result<Vec<(u32, tokio::process::Child)>> {
+    use std::os::unix::process::CommandExt as _;
 
-    // Flatten actions into the flat list expected by the spec:  [key, label, key, label, …]
-    let action_vec: Vec<&str> = actions.iter().flat_map(|(k, l)| [*k, *l]).collect();
+    let sessions = find_active_sessions(system_conn).await?;
+    let mut handles = Vec::new();
 
     for session in sessions {
-        match connect_session_bus(session.uid).await {
-            Err(e) => {
-                warn!(uid = session.uid, "could not connect to session bus: {:#}", e);
-                continue;
+        let uid = session.uid;
+        let runtime_dir = format!("/run/user/{}", uid);
+
+        let mut std_cmd = std::process::Command::new("notify-send");
+        std_cmd
+            .arg("--wait")
+            .arg(format!("--app-name={}", app_name));
+        for (key, label) in actions {
+            std_cmd.arg(format!("--action={}={}", key, label));
+        }
+        std_cmd
+            .arg(summary)
+            .arg(body)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+
+        // Run as the actual user so the notification reaches their session bus.
+        std_cmd.uid(uid).gid(uid);
+
+        let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+
+        match tokio_cmd.spawn() {
+            Ok(child) => {
+                debug!(uid, "notify-send spawned");
+                handles.push((uid, child));
             }
-            Ok(conn) => {
-                match send_notification(&conn, app_name, summary, body, &action_vec, -1).await {
-                    Err(e) => {
-                        warn!(uid = session.uid, "could not send notification: {:#}", e);
-                    }
-                    Ok(id) => {
-                        debug!(uid = session.uid, notification_id = id, "notification sent");
-                        results.push((id, conn));
-                    }
-                }
+            Err(e) => {
+                warn!(uid, "spawn notify-send: {:#}", e);
             }
         }
     }
 
-    Ok(results)
+    Ok(handles)
 }
 
-/// Send a single notification on the given connection and return the assigned id.
-pub async fn send_notification(
-    conn: &Connection,
-    app_name: &str,
-    summary: &str,
-    body: &str,
-    actions: &[&str],
-    expire_timeout: i32,
-) -> Result<u32> {
-    let proxy = NotificationsProxy::new(conn)
-        .await
-        .context("build NotificationsProxy")?;
-
-    let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-
-    let id = proxy
-        .notify(
-            app_name,
-            0,
-            "phone",
-            summary,
-            body,
-            actions.to_vec(),
-            hints,
-            expire_timeout,
-        )
-        .await
-        .context("Notify call")?;
-
-    Ok(id)
-}
-
-/// Close a previously sent notification.
-pub async fn close_notification(conn: &Connection, notification_id: u32) -> Result<()> {
-    let proxy = NotificationsProxy::new(conn)
-        .await
-        .context("build NotificationsProxy")?;
-    proxy
-        .close_notification(notification_id)
-        .await
-        .context("CloseNotification")?;
-    Ok(())
-}
-
-/// Wait up to `timeout_secs` for the user to invoke an action on `notification_id`.
+/// Wait up to `timeout_secs` for the user to invoke an action on the
+/// `notify-send --wait` child process.
 ///
-/// Returns `Some(action_key)` if an action was invoked, or `None` if the
-/// notification was closed / timed out without an action.
-pub async fn monitor_action(
-    conn: &Connection,
-    notification_id: u32,
+/// Returns `Some(action_key)` if the user clicked a button, or `None` if the
+/// notification was dismissed / timed out.  On timeout the child is killed.
+pub async fn wait_for_action(
+    child: tokio::process::Child,
     timeout_secs: u64,
-) -> Result<Option<String>> {
-    let proxy = NotificationsProxy::new(conn)
-        .await
-        .context("build NotificationsProxy for monitor")?;
+) -> Option<String> {
+    // Move `child` into a task so `wait_with_output` (which takes ownership)
+    // can run independently, and we can impose a timeout without a borrow conflict.
+    let task = tokio::spawn(async move {
+        let output = child.wait_with_output().await.ok()?;
+        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    });
 
-    let mut action_stream = proxy
-        .receive_action_invoked()
-        .await
-        .context("subscribe ActionInvoked")?;
-
-    let mut closed_stream = proxy
-        .receive_notification_closed()
-        .await
-        .context("subscribe NotificationClosed")?;
-
-    let timeout = tokio::time::sleep(Duration::from_secs(timeout_secs));
-    tokio::pin!(timeout);
-
-    loop {
-        tokio::select! {
-            Some(signal) = action_stream.next() => {
-                if let Ok(args) = signal.args() {
-                    if args.notification_id == notification_id {
-                        return Ok(Some(args.action_key.clone()));
-                    }
-                }
-            }
-            Some(signal) = closed_stream.next() => {
-                if let Ok(args) = signal.args() {
-                    if args.notification_id == notification_id {
-                        return Ok(None);
-                    }
-                }
-            }
-            _ = &mut timeout => {
-                return Ok(None);
-            }
-        }
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), task).await {
+        Ok(Ok(result)) => result,
+        _ => None,
     }
 }

@@ -13,7 +13,6 @@ pub struct SmsRecord {
     pub direction: String,
     pub is_read: bool,
     pub sent_at: String,
-    pub modem_path: Option<String>,
 }
 
 impl Storage {
@@ -24,13 +23,12 @@ impl Storage {
         text: &str,
         direction: &str,
         sent_at: &DateTime<Utc>,
-        modem_path: Option<&str>,
     ) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO sms_messages (number, text, direction, is_read, sent_at, modem_path)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5)",
-            rusqlite::params![number, text, direction, sent_at.to_rfc3339(), modem_path],
+            "INSERT INTO sms_messages (number, text, direction, is_read, sent_at)
+             VALUES (?1, ?2, ?3, 0, ?4)",
+            rusqlite::params![number, text, direction, sent_at.to_rfc3339()],
         )
         .context("add_sms insert")?;
         Ok(conn.last_insert_rowid())
@@ -52,11 +50,11 @@ impl Storage {
         let conn = self.lock();
         let sql = match limit {
             Some(n) => format!(
-                "SELECT id, number, text, direction, is_read, sent_at, modem_path \
+                "SELECT id, number, text, direction, is_read, sent_at \
                  FROM sms_messages ORDER BY sent_at DESC LIMIT {}",
                 n
             ),
-            None => "SELECT id, number, text, direction, is_read, sent_at, modem_path \
+            None => "SELECT id, number, text, direction, is_read, sent_at \
                      FROM sms_messages ORDER BY sent_at DESC"
                 .to_string(),
         };
@@ -72,7 +70,6 @@ impl Storage {
                     direction: row.get(3)?,
                     is_read: is_read_int != 0,
                     sent_at: row.get(5)?,
-                    modem_path: row.get(6)?,
                 })
             })
             .context("get_messages query_map")?

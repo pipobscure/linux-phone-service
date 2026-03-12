@@ -65,12 +65,14 @@ async fn main() -> Result<()> {
         "DBUS service registered"
     );
 
-    // Obtain an InterfaceRef so the modem monitor can emit signals.
+    // Obtain an InterfaceRef so the modem monitor and dial() can emit signals.
     let service_ref = system_conn
         .object_server()
         .interface::<_, PhoneService>(OBJECT_PATH)
         .await
         .context("get interface ref")?;
+
+    state.service_ref.set(service_ref.clone()).ok();
 
     // Start the modem monitor.
     ModemMonitor::start(Arc::new(system_conn.clone()), state.clone(), service_ref).await;

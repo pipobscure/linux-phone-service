@@ -1,15 +1,18 @@
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde_json;
 use tracing::info;
 use zbus::object_server::SignalContext;
 use zbus::zvariant::Value;
-use zbus::interface;
+use zbus::{interface, Connection};
 
-use crate::dbus_interfaces::modem_manager::{ModemProxy, VoiceProxy, MessagingProxy, SmsProxy, CallProxy};
+use crate::dbus_interfaces::modem_manager::{
+    MessagingProxy, ObjectManagerProxy, SmsProxy, VoiceProxy, CallProxy,
+};
 use crate::error::to_fdo_error;
-use crate::service::{ActiveCall, CallDirection, ModemInfo, SharedState};
+use crate::service::{ActiveCall, CallDirection, SharedState};
 
 /// The main DBUS service object, registered at `/fyi/ordner/Phone`.
 pub struct PhoneService {
@@ -20,6 +23,34 @@ impl PhoneService {
     pub fn new(state: Arc<SharedState>) -> Self {
         Self { state }
     }
+}
+
+/// Return the path of the preferred (most-capable) modem, falling back to a
+/// live ModemManager query if the preferred path is not yet cached.
+async fn find_active_modem_path(conn: &Connection, state: &SharedState) -> zbus::fdo::Result<String> {
+    // Fast path: use the capability-ranked preferred modem tracked by the monitor.
+    if let Some(path) = state.preferred_modem_path.lock().await.clone() {
+        return Ok(path);
+    }
+    // Fallback: query ModemManager directly (e.g. called before the monitor ran).
+    let obj_mgr = ObjectManagerProxy::new(conn)
+        .await
+        .map_err(|e| zbus::fdo::Error::Failed(format!("ObjectManagerProxy: {}", e)))?;
+    let objects = obj_mgr
+        .get_managed_objects()
+        .await
+        .map_err(|e| zbus::fdo::Error::Failed(format!("GetManagedObjects: {}", e)))?;
+    objects
+        .into_iter()
+        .filter_map(|(path, ifaces)| {
+            if ifaces.contains_key("org.freedesktop.ModemManager1.Modem") {
+                Some(path.to_string())
+            } else {
+                None
+            }
+        })
+        .next()
+        .ok_or_else(|| zbus::fdo::Error::Failed("no modem available".into()))
 }
 
 #[interface(name = "fyi.ordner.Phone")]
@@ -61,32 +92,34 @@ impl PhoneService {
         message_id: i64,
     ) -> zbus::Result<()>;
 
-    /// Emitted when a new modem is detected.
+    /// Emitted when phone availability changes (modem appears or disappears).
     #[zbus(signal)]
-    pub async fn modem_added(
+    pub async fn availability_changed(
         ctxt: &SignalContext<'_>,
-        modem_path: &str,
-    ) -> zbus::Result<()>;
-
-    /// Emitted when a modem disappears.
-    #[zbus(signal)]
-    pub async fn modem_removed(
-        ctxt: &SignalContext<'_>,
-        modem_path: &str,
+        available: bool,
     ) -> zbus::Result<()>;
 
     // ── Methods ───────────────────────────────────────────────────────────────
 
+    /// Returns true if at least one modem is currently available. Always queries live.
+    pub async fn has_modem(&self) -> zbus::fdo::Result<bool> {
+        Ok(find_active_modem_path(&self.state.system_conn, &self.state).await.is_ok())
+    }
+
+    /// Returns (voice_available, sms_available).
+    /// voice_available is true only when the modem supports circuit-switched voice
+    /// (POTS / CDMA / GSM-UMTS capability).  sms_available is true whenever any
+    /// modem is present, because data-only modems can still send/receive SMS.
+    pub async fn get_capabilities(&self) -> zbus::fdo::Result<(bool, bool)> {
+        let voice = self.state.voice_available.load(Ordering::Relaxed);
+        let sms = self.state.sms_available.load(Ordering::Relaxed);
+        Ok((voice, sms))
+    }
+
     /// Initiate an outgoing voice call. Returns the ModemManager Call object path.
     pub async fn dial(&self, number: String) -> zbus::fdo::Result<String> {
         info!(number, "Dial requested");
-        let modems = self.state.known_modems.lock().await;
-        let modem_path = modems
-            .keys()
-            .next()
-            .cloned()
-            .ok_or_else(|| zbus::fdo::Error::Failed("no modem available".into()))?;
-        drop(modems);
+        let modem_path = find_active_modem_path(&self.state.system_conn, &self.state).await?;
 
         let voice = VoiceProxy::builder(&self.state.system_conn)
             .path(modem_path.as_str())
@@ -103,7 +136,6 @@ impl PhoneService {
             .await
             .map_err(|e| zbus::fdo::Error::Failed(format!("CreateCall: {}", e)))?;
 
-        // Record the outgoing call in the database.
         let now = chrono::Utc::now();
         let db_id = self
             .state
@@ -113,18 +145,54 @@ impl PhoneService {
 
         let call_path_str = call_path.to_string();
 
-        let mut active = self.state.active_calls.lock().await;
-        active.insert(
-            call_path_str.clone(),
-            ActiveCall {
-                call_path: call_path_str.clone(),
-                number: number.clone(),
-                direction: CallDirection::Outgoing,
-                db_id,
-                audio_session: None,
-                started_at: now,
-            },
-        );
+        {
+            let mut active = self.state.active_calls.lock().await;
+            active.insert(
+                call_path_str.clone(),
+                ActiveCall {
+                    call_path: call_path_str.clone(),
+                    number: number.clone(),
+                    direction: CallDirection::Outgoing,
+                    db_id,
+                    audio_session: None,
+                    started_at: now,
+                },
+            );
+        }
+
+        // Spawn: Start() the call (CreateCall only creates the object) and monitor state.
+        // Both are fire-and-forget so Dial() returns immediately to the caller.
+        if let Some(sref) = self.state.service_ref.get() {
+            let conn = self.state.system_conn.clone();
+            let cp = call_path_str.clone();
+            let num = number.clone();
+            let st = self.state.clone();
+            let sref = sref.clone();
+            let mp = modem_path.clone();
+            tokio::spawn(async move {
+                // Start() initiates actual dialling; run before the state monitor.
+                match CallProxy::builder(&conn)
+                    .path(cp.as_str())
+                    .and_then(|b| Ok(b))
+                    .ok()
+                {
+                    Some(builder) => match builder.build().await {
+                        Ok(proxy) => {
+                            if let Err(e) = proxy.start().await {
+                                tracing::warn!(call_path = cp, "Call.Start failed: {:#}", e);
+                            }
+                        }
+                        Err(e) => tracing::warn!(call_path = cp, "build CallProxy for Start: {:#}", e),
+                    },
+                    None => tracing::warn!(call_path = cp, "CallProxy builder failed for Start"),
+                }
+                if let Err(e) =
+                    crate::modem::monitor_call_state(conn, &cp, &num, st, sref, &mp).await
+                {
+                    tracing::error!(call_path = cp, "monitor_call_state (dial): {:#}", e);
+                }
+            });
+        }
 
         info!(number, call_path = call_path_str, "outgoing call created");
         Ok(call_path_str)
@@ -167,13 +235,7 @@ impl PhoneService {
     /// Send an SMS. Returns the database message id.
     pub async fn send_sms(&self, number: String, text: String) -> zbus::fdo::Result<i64> {
         info!(number, "SendSms requested");
-        let modems = self.state.known_modems.lock().await;
-        let modem_path = modems
-            .keys()
-            .next()
-            .cloned()
-            .ok_or_else(|| zbus::fdo::Error::Failed("no modem available".into()))?;
-        drop(modems);
+        let modem_path = find_active_modem_path(&self.state.system_conn, &self.state).await?;
 
         let messaging = MessagingProxy::builder(&self.state.system_conn)
             .path(modem_path.as_str())
@@ -207,13 +269,7 @@ impl PhoneService {
         let db_id = self
             .state
             .storage
-            .add_sms(
-                &number,
-                &text,
-                "outgoing",
-                &now,
-                Some(sms_path.as_str()),
-            )
+            .add_sms(&number, &text, "outgoing", &now)
             .map_err(to_fdo_error)?;
 
         Ok(db_id)
@@ -263,42 +319,5 @@ impl PhoneService {
             .storage
             .clear_call_history()
             .map_err(to_fdo_error)
-    }
-
-    /// Return JSON-encoded list of known modems.
-    pub async fn get_modems(&self) -> zbus::fdo::Result<String> {
-        let modems = self.state.known_modems.lock().await;
-        let list: Vec<&ModemInfo> = modems.values().collect();
-        serde_json::to_string(&list).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
-    }
-
-    /// Enable a modem.
-    pub async fn enable_modem(&self, modem_path: String) -> zbus::fdo::Result<()> {
-        info!(modem_path, "EnableModem requested");
-        let proxy = ModemProxy::builder(&self.state.system_conn)
-            .path(modem_path.as_str())
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-            .build()
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        proxy
-            .enable(true)
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(format!("Enable: {}", e)))
-    }
-
-    /// Disable a modem.
-    pub async fn disable_modem(&self, modem_path: String) -> zbus::fdo::Result<()> {
-        info!(modem_path, "DisableModem requested");
-        let proxy = ModemProxy::builder(&self.state.system_conn)
-            .path(modem_path.as_str())
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-            .build()
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        proxy
-            .enable(false)
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(format!("Disable: {}", e)))
     }
 }

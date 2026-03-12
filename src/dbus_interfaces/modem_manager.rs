@@ -54,6 +54,17 @@ pub trait Modem {
 
     #[zbus(property)]
     fn model(&self) -> zbus::Result<String>;
+
+    /// Bitmask of current capabilities (MM_MODEM_CAPABILITY).
+    /// POTS=0x01, CDMA/EVDO=0x02, GSM/UMTS=0x04, LTE=0x08, 5GNR=0x40.
+    #[zbus(property)]
+    fn current_capabilities(&self) -> zbus::Result<u32>;
+
+    /// Array of (port-name, port-type) pairs.
+    /// MM_MODEM_PORT_TYPE: NET=2, AT=3, QCDM=4, GPS=5, QMI=6, MBIM=7, AUDIO=8, IGNORED=9.
+    /// Presence of an AUDIO (type 8) port indicates hardware voice support.
+    #[zbus(property)]
+    fn ports(&self) -> zbus::Result<Vec<(String, u32)>>;
 }
 
 /// org.freedesktop.ModemManager1.Modem.Voice
@@ -89,6 +100,9 @@ pub mod call {
         default_service = "org.freedesktop.ModemManager1"
     )]
     pub trait Call {
+        /// Start an outgoing call (must be called after CreateCall).
+        fn start(&self) -> zbus::Result<()>;
+
         /// Accept an incoming call.
         fn accept(&self) -> zbus::Result<()>;
 
